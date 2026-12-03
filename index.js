@@ -43,8 +43,14 @@ let lastVoiceTrigger = 0;
 let ttsEngine = null;
 const overlayClients = new Set();
 
-function startOverlayServer(onVoiceInput) {
+function startOverlayServer(onVoiceInput, onShutdown) {
   const server = http.createServer(async (req, res) => {
+    if (req.url === '/shutdown') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, message: 'Shutting down cleanly...' }));
+      if (onShutdown) onShutdown();
+      return;
+    }
     if (req.method === 'POST' && req.url === '/mic') {
       let body = '';
       req.on('data', (chunk) => { body += chunk; });
@@ -99,15 +105,20 @@ function startOverlayServer(onVoiceInput) {
   return { server, wss };
 }
 
-function shouldRespondToVoice(text) {
-  const clean = text.trim();
-  if (!clean || clean.length < 3) return false;
+  function shouldRespondToVoice(text) {
+    const clean = text.trim();
+    const wordCount = clean.split(/\s+/).length;
+    if (!clean || wordCount < 2) return false;
 
-  // Trigger immediately if Vex, Zuzu, or "you guys / yall" is mentioned, or if you ask a question
-  const directAddress = /\b(vex|zuzu|you guys|y'all|yall|co-?hosts?)\b/i.test(clean);
-  const isQuestion = clean.endsWith('?');
-  return directAddress || isQuestion;
-}
+    const directAddress = /\b(vex|zuzu|you guys|y'all|yall|co-?hosts?)\b/i.test(clean);
+    const isQuestion =
+      clean.endsWith('?') ||
+      /^(what|how|why|when|where|who|did you|can you|do you|should we|is that)\b/i.test(clean);
+    const streamReactionCue =
+      /\b(frick|bulldicks?|nut?|ball|eyeball|eye suck|balls?|eyes?|died|death|messed up|reset|bad run|no way)\b/i.test(clean);
+
+    return directAddress || isQuestion || streamReactionCue;
+  }
 
   async function speakInOverlay(speaker, text, voiceId) {
     if (!ttsEngine || overlayClients.size === 0) return;
@@ -298,9 +309,12 @@ async function main() {
   });
   console.log(`[TTS] Ready! Vex=${VEX_VOICE}, Zuzu=${ZUZU_VOICE}`);
 
-  const { server } = startOverlayServer((voiceNote) => {
-    runTurn(voiceNote);
-  });
+  const { server } = startOverlayServer(
+      (voiceNote) => {
+        runTurn(voiceNote);
+      },
+      () => gracefulExit()
+    );
   await connectOBS();
 
   const history = [];
@@ -312,6 +326,14 @@ async function main() {
   const SCREEN_CHECK = Symbol('screenCheck'); // Sends a special symbol to indicate a screen check turn
 
   async function runTurn(userMessage = null) {
+      if (typeof userMessage === 'string' && userMessage.startsWith('[Voice]')) {
+        // Remove any older queued [Voice] prompts so they always answer your latest thought
+        for (let i = pendingQueue.length - 1; i >= 0; i--) {
+          if (typeof pendingQueue[i] === 'string' && pendingQueue[i].startsWith('[Voice]')) {
+            pendingQueue.splice(i, 1);
+          }
+        }
+      }
       pendingQueue.push(userMessage ?? SCREEN_CHECK);
 
       if (isThinking) return;
@@ -383,6 +405,22 @@ async function main() {
     runTurn(contextNote);
   });
 
+  // Exit routine that can be triggered multiple ways
+  async function gracefulExit() {
+    if (watchTimer) clearInterval(watchTimer);
+    const summary = await summarizeSession(history);
+    if (summary) {
+      memory.sessions.push(summary);
+      await saveMemory(memory);
+      console.log('\nSaved session summary to memory.json.');
+    }
+    if (obsConnected) await obs.disconnect();
+    await twitchClient?.disconnect().catch(() => {});
+    server.close();
+    rl.close();
+    process.exit(0);
+  }
+
   console.log('\nCommands:');
   console.log('  - Type a message + Enter to talk (also sends current OBS frame)');
   console.log('  - Press Enter on a blank line to have them look at your screen right now');
@@ -394,18 +432,7 @@ async function main() {
     const userInput = rawInput.trim();
 
     if (userInput.toLowerCase() === 'exit') {
-      if (watchTimer) clearInterval(watchTimer);
-      const summary = await summarizeSession(history);
-      if (summary) {
-        memory.sessions.push(summary);
-        await saveMemory(memory);
-        console.log('\nSaved session summary to memory.json.');
-      }
-      if (obsConnected) await obs.disconnect();
-      await twitchClient?.disconnect().catch(() => {});
-      server.close();
-      rl.close();
-      process.exit(0);
+      await gracefulExit();
     }
 
 

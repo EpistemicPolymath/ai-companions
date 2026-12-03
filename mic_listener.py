@@ -8,7 +8,7 @@ MIC_DEVICE_INDEX = 9  # Other options include 3, 10, 44, 94
 SAMPLE_RATE = 16000
 BLOCK_SECONDS = 0.25
 SILENCE_THRESHOLD = 0.012
-SILENCE_HANG_SECONDS = 0.8
+SILENCE_HANG_SECONDS = 0.55 # Old 0.8 Tightens transcription
 MIN_SPEECH_SECONDS = 0.5
 ENDPOINT = "http://127.0.0.1:3777/mic"
 
@@ -52,7 +52,7 @@ with sd.InputStream(
             if len(audio) / SAMPLE_RATE < MIN_SPEECH_SECONDS:
                 continue
 
-            segments, _ = model.transcribe(audio, vad_filter=True, language="en")
+            segments, _ = model.transcribe(audio, language="en")
             text = " ".join(seg.text.strip() for seg in segments).strip()
             if text:
                 print(f"[Heard] {text}")
