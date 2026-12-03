@@ -421,10 +421,16 @@ async function main() {
     process.exit(0);
   }
 
+  watchTimer = setInterval(() => {
+    if (!isThinking && pendingQueue.length === 0) {
+      runTurn(null);
+    }
+  }, 30000);
+
   console.log('\nCommands:');
   console.log('  - Type a message + Enter to talk (also sends current OBS frame)');
   console.log('  - Press Enter on a blank line to have them look at your screen right now');
-  console.log('  - Type "/watch on" or "/watch off" to toggle 15s auto-screen checks');
+  console.log('  - Type "/watch on" or "/watch off" to toggle 30s auto-screen checks');
   console.log('  - Type "exit" to save memory and quit\n');
 
   while (true) {
@@ -437,11 +443,12 @@ async function main() {
 
 
     if (userInput.toLowerCase() === '/watch on') {
+      if (watchTimer) clearInterval(watchTimer);
       watchTimer = setInterval(() => {
         if (!isThinking && pendingQueue.length === 0) {
           runTurn(null);
         }
-      }, 15000);
+      }, 30000);
       continue;
     }
 
