@@ -1,26 +1,133 @@
 import 'dotenv/config';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import { GoogleGenAI } from '@google/genai';
 import OBSWebSocket from 'obs-websocket-js';
+import tmi from 'tmi.js';
+import { KokoroTTS } from 'kokoro-js';
+import { WebSocketServer } from 'ws';
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 const MODEL = 'gemini-3.5-flash-lite';
 
 const OBS_URL = process.env.OBS_WEBSOCKET_URL || 'ws://127.0.0.1:4455';
 const OBS_PASSWORD = process.env.OBS_WEBSOCKET_PASSWORD || '';
-const OBS_SOURCE = process.env.OBS_SOURCE_NAME || 'Game Capture';
+const OBS_SOURCE = process.env.OBS_SOURCE_NAME || 'NS-OpenGOAL';
+
+const VEX_VOICE = process.env.VEX_VOICE || 'am_fenrir';
+const ZUZU_VOICE = process.env.ZUZU_VOICE || 'af_heart';
+const OVERLAY_PORT = Number(process.env.OVERLAY_PORT || 3777);
 
 const DATA_DIR = path.resolve('.');
 const KNOWLEDGE_PATH = path.join(DATA_DIR, 'Jak Master Knowledge Base.md');
 const VEX_PATH = path.join(DATA_DIR, 'agents', 'vex.md');
 const ZUZU_PATH = path.join(DATA_DIR, 'agents', 'zuzu.md');
 const MEMORY_PATH = path.join(DATA_DIR, 'memory.json');
+const OVERLAY_PATH = path.join(DATA_DIR, 'overlay.html');
 
 const obs = new OBSWebSocket();
 let obsConnected = false;
+
+const TWITCH_CHANNEL = process.env.TWITCH_CHANNEL || '';
+const chatBuffer = [];
+const MAX_CHAT_MESSAGES = 10;
+let lastMentionTrigger = 0;
+
+let ttsEngine = null;
+const overlayClients = new Set();
+
+function startOverlayServer() {
+  const server = http.createServer(async (req, res) => {
+    if (req.url === '/' || req.url === '/overlay.html') {
+      const html = await fs.readFile(OVERLAY_PATH, 'utf8');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html);
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not found');
+  });
+
+  const wss = new WebSocketServer({ server });
+  wss.on('connection', (ws) => {
+    overlayClients.add(ws);
+    ws.on('close', () => overlayClients.delete(ws));
+  });
+
+  server.listen(OVERLAY_PORT, '127.0.0.1', () => {
+    console.log(`[Overlay] Ready at http://127.0.0.1:${OVERLAY_PORT}`);
+  });
+
+  return { server, wss };
+}
+
+async function speakInOverlay(speaker, text, voiceId) {
+  if (!ttsEngine || overlayClients.size === 0) return;
+
+  try {
+    const audio = await ttsEngine.generate(text, { voice: voiceId });
+    const wavBuffer = Buffer.from(audio.toWav());
+    const payload = JSON.stringify({
+      type: 'speak',
+      speaker,
+      text,
+      audioBase64: wavBuffer.toString('base64')
+    });
+
+    for (const client of overlayClients) {
+      if (client.readyState === 1) {
+        client.send(payload);
+      }
+    }
+  } catch (err) {
+    console.log(`[TTS] Failed for ${speaker}: ${err.message}`);
+  }
+}
+
+function connectTwitchChat(onMention) {
+  if (!TWITCH_CHANNEL) {
+    console.log('[Twitch] No TWITCH_CHANNEL set; chat buffer disabled.');
+    return null;
+  }
+
+  const client = new tmi.Client({
+    channels: [TWITCH_CHANNEL]
+  });
+
+  client.on('message', (_channel, tags, message, self) => {
+    if (self) return;
+    const username = tags['display-name'] || tags.username || 'viewer';
+    const cleanMsg = message.trim();
+    if (!cleanMsg) return;
+
+    const displayLabel = username.toLowerCase() === 'polythepole'
+      ? 'PolyThePole (Pole)'
+      : username;
+
+    chatBuffer.push(`${displayLabel}: ${cleanMsg}`);
+    console.log(`[Chat Buffer] ${displayLabel}: ${cleanMsg}`);
+    if (chatBuffer.length > MAX_CHAT_MESSAGES) {
+      chatBuffer.shift();
+    }
+
+    if (/\b(vex|zuzu)\b/i.test(cleanMsg)) {
+      const now = Date.now();
+      if (now - lastMentionTrigger > 20000) {
+        lastMentionTrigger = now;
+        onMention(`Chat mentioned Vex/Zuzu: ${displayLabel} said "${cleanMsg}"`);
+      }
+    }
+  });
+
+  client.connect()
+    .then(() => console.log(`[Twitch] Listening to #${TWITCH_CHANNEL} (last ${MAX_CHAT_MESSAGES} msgs buffered)`))
+    .catch((err) => console.log(`[Twitch] Connection failed: ${err.message}`));
+
+  return client;
+}
 
 async function connectOBS() {
   try {
@@ -44,7 +151,6 @@ async function captureFrameBase64() {
       imageCompressionQuality: 75
     });
 
-    // Strip "data:image/jpeg;base64," header
     return imageData.replace(/^data:image\/\w+;base64,/, '');
   } catch (err) {
     console.log(`[OBS] Screenshot failed: ${err.message}`);
@@ -66,10 +172,14 @@ async function saveMemory(memory) {
 }
 
 async function askAgent({ personaText, knowledgeText, memory, history, agentName, frameBase64 }) {
+  const hasRecentChat = chatBuffer.length > 0;
   const textPrompt = [
     `Shared Knowledge Base:\n${knowledgeText}`,
     `Long-Term Memory (past sessions):\n${JSON.stringify(memory.sessions.slice(-10), null, 2)}`,
     `Recent Conversation:\n${history.slice(-12).map((m) => `${m.speaker}: ${m.text}`).join('\n')}`,
+    hasRecentChat
+      ? `Recent Twitch Chat (last ${chatBuffer.length} messages):\n${chatBuffer.join('\n')}`
+      : 'Recent Twitch Chat: (none yet)',
     frameBase64
       ? `A live screenshot of Poly's game screen is attached. React to what is happening on screen (and/or what Poly or your co-host just said), or output PASS if nothing noteworthy happened.`
       : `Now write ${agentName}'s next reply (or PASS).`
@@ -118,57 +228,81 @@ async function main() {
     loadMemory()
   ]);
 
+  console.log('[TTS] Loading local Kokoro voice model...');
+  ttsEngine = await KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', {
+    dtype: 'q8',
+    device: 'cpu'
+  });
+  console.log(`[TTS] Ready! Vex=${VEX_VOICE}, Zuzu=${ZUZU_VOICE}`);
+
+  const { server } = startOverlayServer();
   await connectOBS();
 
   const history = [];
   const rl = readline.createInterface({ input, output });
   let watchTimer = null;
   let isThinking = false;
+  const pendingQueue = [];
 
   async function runTurn(userMessage = null) {
+    if (userMessage) {
+      pendingQueue.push(userMessage);
+    }
+
     if (isThinking) return;
     isThinking = true;
 
     try {
-      if (userMessage) {
-        history.push({ speaker: 'Poly', text: userMessage });
-      }
+      while (pendingQueue.length > 0 || userMessage === null) {
+        const nextMsg = pendingQueue.shift() ?? null;
+        if (nextMsg) {
+          history.push({ speaker: 'Poly', text: nextMsg });
+        }
 
-      const frameBase64 = await captureFrameBase64();
+        const frameBase64 = await captureFrameBase64();
 
-      const vexReply = await askAgent({
-        personaText: vexText,
-        knowledgeText,
-        memory,
-        history,
-        agentName: 'Vex',
-        frameBase64
-      });
+        const vexReply = await askAgent({
+          personaText: vexText,
+          knowledgeText,
+          memory,
+          history,
+          agentName: 'Vex',
+          frameBase64
+        });
 
-      if (vexReply && vexReply !== 'PASS') {
-        console.log(`\nVex: ${vexReply}`);
-        history.push({ speaker: 'Vex', text: vexReply });
-      }
+        if (vexReply && vexReply !== 'PASS') {
+          console.log(`\nVex: ${vexReply}`);
+          history.push({ speaker: 'Vex', text: vexReply });
+          await speakInOverlay('Vex', vexReply, VEX_VOICE);
+        }
 
-      const zuzuReply = await askAgent({
-        personaText: zuzuText,
-        knowledgeText,
-        memory,
-        history,
-        agentName: 'Zuzu',
-        frameBase64
-      });
+        const zuzuReply = await askAgent({
+          personaText: zuzuText,
+          knowledgeText,
+          memory,
+          history,
+          agentName: 'Zuzu',
+          frameBase64
+        });
 
-      if (zuzuReply && zuzuReply !== 'PASS') {
-        console.log(`Zuzu: ${zuzuReply}\n`);
-        history.push({ speaker: 'Zuzu', text: zuzuReply });
-      } else if (vexReply && vexReply !== 'PASS') {
-        console.log('');
+        if (zuzuReply && zuzuReply !== 'PASS') {
+          console.log(`Zuzu: ${zuzuReply}\n`);
+          history.push({ speaker: 'Zuzu', text: zuzuReply });
+          await speakInOverlay('Zuzu', zuzuReply, ZUZU_VOICE);
+        } else if (vexReply && vexReply !== 'PASS') {
+          console.log('');
+        }
+
+        if (userMessage === null) break;
       }
     } finally {
       isThinking = false;
     }
   }
+
+  const twitchClient = connectTwitchChat((contextNote) => {
+    runTurn(contextNote);
+  });
 
   console.log('\nCommands:');
   console.log('  - Type a message + Enter to talk (also sends current OBS frame)');
@@ -189,6 +323,8 @@ async function main() {
         console.log('\nSaved session summary to memory.json.');
       }
       if (obsConnected) await obs.disconnect();
+      await twitchClient?.disconnect().catch(() => {});
+      server.close();
       rl.close();
       break;
     }
@@ -210,7 +346,6 @@ async function main() {
       continue;
     }
 
-    // Blank Enter = look at screen silently; text = speak + look at screen
     await runTurn(userInput || null);
   }
 }
