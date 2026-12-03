@@ -36,17 +36,52 @@ const chatBuffer = [];
 const MAX_CHAT_MESSAGES = 10;
 let lastMentionTrigger = 0;
 
+const micBuffer = [];
+const MAX_MIC_LINES = 6;
+let lastVoiceTrigger = 0;
+
 let ttsEngine = null;
 const overlayClients = new Set();
 
-function startOverlayServer() {
+function startOverlayServer(onVoiceInput) {
   const server = http.createServer(async (req, res) => {
+    if (req.method === 'POST' && req.url === '/mic') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        try {
+          const { text } = JSON.parse(body || '{}');
+          const clean = (text ?? '').trim();
+          if (clean) {
+            micBuffer.push(`Poly (Mic): ${clean}`);
+            if (micBuffer.length > MAX_MIC_LINES) micBuffer.shift();
+            console.log(`[Mic] ${clean}`);
+
+            if (shouldRespondToVoice(clean)) {
+              const now = Date.now();
+              if (now - lastVoiceTrigger > 5000) {
+                lastVoiceTrigger = now;
+                onVoiceInput(`[Voice] ${clean}`);
+              }
+            }
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+        } catch {
+          res.writeHead(400);
+          res.end('Bad JSON');
+        }
+      });
+      return;
+    }
+
     if (req.url === '/' || req.url === '/overlay.html') {
       const html = await fs.readFile(OVERLAY_PATH, 'utf8');
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(html);
       return;
     }
+
     res.writeHead(404);
     res.end('Not found');
   });
@@ -62,6 +97,16 @@ function startOverlayServer() {
   });
 
   return { server, wss };
+}
+
+function shouldRespondToVoice(text) {
+  const clean = text.trim();
+  if (!clean || clean.length < 3) return false;
+
+  // Trigger immediately if Vex, Zuzu, or "you guys / yall" is mentioned, or if you ask a question
+  const directAddress = /\b(vex|zuzu|you guys|y'all|yall|co-?hosts?)\b/i.test(clean);
+  const isQuestion = clean.endsWith('?');
+  return directAddress || isQuestion;
 }
 
   async function speakInOverlay(speaker, text, voiceId) {
@@ -187,10 +232,14 @@ async function saveMemory(memory) {
 
 async function askAgent({ personaText, knowledgeText, memory, history, agentName, frameBase64 }) {
   const hasRecentChat = chatBuffer.length > 0;
+  const hasRecentMic = micBuffer.length > 0;
   const textPrompt = [
     `Shared Knowledge Base:\n${knowledgeText}`,
     `Long-Term Memory (past sessions):\n${JSON.stringify(memory.sessions.slice(-10), null, 2)}`,
     `Recent Conversation:\n${history.slice(-12).map((m) => `${m.speaker}: ${m.text}`).join('\n')}`,
+    hasRecentMic
+      ? `Recent Streamer Mic Chatter:\n${micBuffer.join('\n')}`
+      : 'Recent Streamer Mic Chatter: (none yet)',
     hasRecentChat
       ? `Recent Twitch Chat (last ${chatBuffer.length} messages):\n${chatBuffer.join('\n')}`
       : 'Recent Twitch Chat: (none yet)',
@@ -249,7 +298,9 @@ async function main() {
   });
   console.log(`[TTS] Ready! Vex=${VEX_VOICE}, Zuzu=${ZUZU_VOICE}`);
 
-  const { server } = startOverlayServer();
+  const { server } = startOverlayServer((voiceNote) => {
+    runTurn(voiceNote);
+  });
   await connectOBS();
 
   const history = [];

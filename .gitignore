@@ -1,4 +1,5 @@
 node_modules/
 .env
+.venv/
 memory.json
 voice-samples/
