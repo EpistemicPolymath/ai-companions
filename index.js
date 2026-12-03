@@ -7,7 +7,7 @@ import { stdin as input, stdout as output } from 'node:process';
 import { GoogleGenAI } from '@google/genai';
 import OBSWebSocket from 'obs-websocket-js';
 import tmi from 'tmi.js';
-import { KokoroTTS } from 'kokoro-js';
+import { KokoroTTS, TextSplitterStream } from 'kokoro-js';
 import { WebSocketServer } from 'ws';
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
@@ -64,28 +64,42 @@ function startOverlayServer() {
   return { server, wss };
 }
 
-async function speakInOverlay(speaker, text, voiceId) {
-  if (!ttsEngine || overlayClients.size === 0) return;
+  async function speakInOverlay(speaker, text, voiceId) {
+    if (!ttsEngine || overlayClients.size === 0) return;
 
-  try {
-    const audio = await ttsEngine.generate(text, { voice: voiceId });
-    const wavBuffer = Buffer.from(audio.toWav());
-    const payload = JSON.stringify({
-      type: 'speak',
-      speaker,
-      text,
-      audioBase64: wavBuffer.toString('base64')
-    });
+    try {
+      const splitter = new TextSplitterStream();
+      const stream = ttsEngine.stream(splitter, { voice: voiceId });
 
-    for (const client of overlayClients) {
-      if (client.readyState === 1) {
-        client.send(payload);
+      // Feed the text into the splitter and close it so it knows all sentences arrived
+      splitter.push(text);
+      splitter.close();
+
+      let chunkIndex = 0;
+      for await (const { audio } of stream) {
+        chunkIndex++;
+        if (chunkIndex === 1) {
+          console.log(`[TTS] ${speaker} first chunk ready!`);
+        }
+
+        const wavBuffer = Buffer.from(audio.toWav());
+        const payload = JSON.stringify({
+          type: 'speak',
+          speaker,
+          text,
+          audioBase64: wavBuffer.toString('base64')
+        });
+
+        for (const client of overlayClients) {
+          if (client.readyState === 1) {
+            client.send(payload);
+          }
+        }
       }
+    } catch (err) {
+      console.log(`[TTS] Failed for ${speaker}: ${err.message}`);
     }
-  } catch (err) {
-    console.log(`[TTS] Failed for ${speaker}: ${err.message}`);
   }
-}
 
 function connectTwitchChat(onMention) {
   if (!TWITCH_CHANNEL) {
@@ -243,62 +257,76 @@ async function main() {
   let watchTimer = null;
   let isThinking = false;
   const pendingQueue = [];
+  const isPass = (text) => !text || /^pass[.!]?$/i.test(text.trim()); // Check if the agent's response is a "pass" (no action needed)
+  const SCREEN_CHECK = Symbol('screenCheck'); // Sends a special symbol to indicate a screen check turn
 
   async function runTurn(userMessage = null) {
-    if (userMessage) {
-      pendingQueue.push(userMessage);
-    }
+      pendingQueue.push(userMessage ?? SCREEN_CHECK);
 
-    if (isThinking) return;
-    isThinking = true;
+      if (isThinking) return;
+      isThinking = true;
 
-    try {
-      while (pendingQueue.length > 0 || userMessage === null) {
-        const nextMsg = pendingQueue.shift() ?? null;
-        if (nextMsg) {
-          history.push({ speaker: 'Poly', text: nextMsg });
+      try {
+        while (pendingQueue.length > 0) {
+          const nextItem = pendingQueue.shift();
+          if (nextItem !== SCREEN_CHECK) {
+            history.push({ speaker: 'Poly', text: nextItem });
+          }
+
+          const frameBase64 = await captureFrameBase64();
+
+          console.time('Vex LLM');
+          const vexReply = await askAgent({
+            personaText: vexText,
+            knowledgeText,
+            memory,
+            history,
+            agentName: 'Vex',
+            frameBase64
+          });
+          console.timeEnd('Vex LLM');
+
+          let vexTtsPromise = Promise.resolve();
+          const vexSpoke = !isPass(vexReply);
+
+          if (vexSpoke) {
+            console.log(`\nVex: ${vexReply}`);
+            history.push({ speaker: 'Vex', text: vexReply });
+            console.time('Vex TTS');
+            vexTtsPromise = speakInOverlay('Vex', vexReply, VEX_VOICE).finally(() => {
+              console.timeEnd('Vex TTS');
+            });
+          }
+
+          // Zuzu sees Vex's line in history while Vex's audio renders
+          console.time('Zuzu LLM');
+          const zuzuReply = await askAgent({
+            personaText: zuzuText,
+            knowledgeText,
+            memory,
+            history,
+            agentName: 'Zuzu',
+            frameBase64
+          });
+          console.timeEnd('Zuzu LLM');
+
+          await vexTtsPromise;
+
+          const zuzuSpoke = !isPass(zuzuReply);
+          if (zuzuSpoke) {
+            console.log(`${vexSpoke ? '' : '\n'}Zuzu: ${zuzuReply}\n`);
+            history.push({ speaker: 'Zuzu', text: zuzuReply });
+            console.time('Zuzu TTS');
+            await speakInOverlay('Zuzu', zuzuReply, ZUZU_VOICE);
+            console.timeEnd('Zuzu TTS');
+          } else if (vexSpoke) {
+            console.log('');
+          }
         }
-
-        const frameBase64 = await captureFrameBase64();
-
-        const vexReply = await askAgent({
-          personaText: vexText,
-          knowledgeText,
-          memory,
-          history,
-          agentName: 'Vex',
-          frameBase64
-        });
-
-        if (vexReply && vexReply !== 'PASS') {
-          console.log(`\nVex: ${vexReply}`);
-          history.push({ speaker: 'Vex', text: vexReply });
-          await speakInOverlay('Vex', vexReply, VEX_VOICE);
-        }
-
-        const zuzuReply = await askAgent({
-          personaText: zuzuText,
-          knowledgeText,
-          memory,
-          history,
-          agentName: 'Zuzu',
-          frameBase64
-        });
-
-        if (zuzuReply && zuzuReply !== 'PASS') {
-          console.log(`Zuzu: ${zuzuReply}\n`);
-          history.push({ speaker: 'Zuzu', text: zuzuReply });
-          await speakInOverlay('Zuzu', zuzuReply, ZUZU_VOICE);
-        } else if (vexReply && vexReply !== 'PASS') {
-          console.log('');
-        }
-
-        if (userMessage === null) break;
+      } finally {
+        isThinking = false;
       }
-    } finally {
-      isThinking = false;
     }
-  }
 
   const twitchClient = connectTwitchChat((contextNote) => {
     runTurn(contextNote);
@@ -326,14 +354,16 @@ async function main() {
       await twitchClient?.disconnect().catch(() => {});
       server.close();
       rl.close();
-      break;
+      process.exit(0);
     }
 
+
     if (userInput.toLowerCase() === '/watch on') {
-      if (!watchTimer) {
-        console.log('[Auto-Watch] Enabled (checking screen every 15s)...\n');
-        watchTimer = setInterval(() => runTurn(null), 15000);
-      }
+      watchTimer = setInterval(() => {
+        if (!isThinking && pendingQueue.length === 0) {
+          runTurn(null);
+        }
+      }, 15000);
       continue;
     }
 
