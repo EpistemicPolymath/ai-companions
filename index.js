@@ -10,7 +10,9 @@ import tmi from 'tmi.js';
 import { WebSocketServer } from 'ws';
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-const MODEL = 'gemini-3.5-flash-lite';
+const VEX_MODEL = process.env.VEX_MODEL || 'gemini-3.5-flash';
+const ZUZU_MODEL = process.env.ZUZU_MODEL || 'gemini-3.5-flash-lite';
+const ARCHIVIST_MODEL = process.env.ARCHIVIST_MODEL || 'gemini-3.5-flash-lite';
 
 const OBS_URL = process.env.OBS_WEBSOCKET_URL || 'ws://127.0.0.1:4455';
 const OBS_PASSWORD = process.env.OBS_WEBSOCKET_PASSWORD || '';
@@ -292,9 +294,19 @@ async function captureFrameBase64() {
 async function loadMemory() {
   try {
     const raw = await fs.readFile(MEMORY_PATH, 'utf8');
-    return JSON.parse(raw);
+    const parsed = JSON.parse(raw);
+    return {
+      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+      character_growth: {
+        vex: Array.isArray(parsed.character_growth?.vex) ? parsed.character_growth.vex : [],
+        zuzu: Array.isArray(parsed.character_growth?.zuzu) ? parsed.character_growth.zuzu : []
+      }
+    };
   } catch {
-    return { sessions: [] };
+    return {
+      sessions: [],
+      character_growth: { vex: [], zuzu: [] }
+    };
   }
 }
 
@@ -302,11 +314,14 @@ async function saveMemory(memory) {
   await fs.writeFile(MEMORY_PATH, JSON.stringify(memory, null, 2), 'utf8');
 }
 
-async function askAgent({ personaText, knowledgeText, memory, history, agentName, frameBase64 }) {
+async function askAgent({ personaText, knowledgeText, memory, history, agentName, frameBase64, model }) {
   const hasRecentChat = chatBuffer.length > 0;
   const hasRecentMic = micBuffer.length > 0;
+  const characterNotes = memory.character_growth?.[agentName.toLowerCase()] ?? [];
+
   const textPrompt = [
     `Shared Knowledge Base:\n${knowledgeText}`,
+    `Evolving ${agentName} Notes:\n${characterNotes.length ? characterNotes.join('\n') : '(early days — still establishing quirks)'}`,
     `Long-Term Memory (past sessions):\n${JSON.stringify(memory.sessions.slice(-10), null, 2)}`,
     `Recent Conversation:\n${history.slice(-12).map((m) => `${m.speaker}: ${m.text}`).join('\n')}`,
     hasRecentMic
@@ -328,32 +343,59 @@ async function askAgent({ personaText, knowledgeText, memory, history, agentName
     : textPrompt;
 
   const response = await ai.models.generateContent({
-      model: MODEL,
-      contents,
-      config: {
-        systemInstruction: personaText,
-        temperature: 0.9
-      }
-    });
+    model,
+    contents,
+    config: {
+      systemInstruction: personaText,
+      temperature: 0.9
+    }
+  });
 
   return (response.text ?? '').trim();
 }
 
-async function summarizeSession(history) {
+async function summarizeSession(history, existingGrowth) {
   if (history.length === 0) return null;
 
   const response = await ai.models.generateContent({
-    model: MODEL,
+    model: ARCHIVIST_MODEL,
     contents: [
-      'Summarize this session into 2-4 concise bullet points focusing on gameplay moments, inside jokes, or evolving dynamics between Poly, Vex, and Zuzu. Return ONLY the bullet points.',
-      history.map((m) => `${m.speaker}: ${m.text}`).join('\n')
+      'You are a continuity archivist for a stream with Poly, Vex, and Zuzu.',
+      'Return ONLY valid JSON (no markdown fences) with this exact shape:',
+      '{"session_bullets":"2-4 short bullet lines","vex_growth":["up to 2 short traits/running bits"],"zuzu_growth":["up to 2 short traits/running bits"]}',
+      `Existing Vex notes: ${JSON.stringify(existingGrowth.vex.slice(-6))}`,
+      `Existing Zuzu notes: ${JSON.stringify(existingGrowth.zuzu.slice(-6))}`,
+      'Session transcript:\n' + history.map((m) => `${m.speaker}: ${m.text}`).join('\n')
     ].join('\n\n')
   });
 
-  return {
-    date: new Date().toISOString(),
-    notes: (response.text ?? '').trim()
-  };
+  const rawText = (response.text ?? '').trim().replace(/^```json\s*|\s*```$/g, '');
+
+  try {
+    const parsed = JSON.parse(rawText);
+
+    const notes = Array.isArray(parsed.session_bullets)
+      ? parsed.session_bullets.map((b) => `- ${String(b).trim()}`).join('\n')
+      : String(parsed.session_bullets ?? '').trim();
+
+    return {
+      sessionEntry: {
+        date: new Date().toISOString(),
+        notes
+      },
+      vexAdd: Array.isArray(parsed.vex_growth) ? parsed.vex_growth.slice(0, 2) : [],
+      zuzuAdd: Array.isArray(parsed.zuzu_growth) ? parsed.zuzu_growth.slice(0, 2) : []
+    };
+  } catch {
+    return {
+      sessionEntry: {
+        date: new Date().toISOString(),
+        notes: rawText
+      },
+      vexAdd: [],
+      zuzuAdd: []
+    };
+  }
 }
 
 async function main() {
@@ -422,7 +464,8 @@ async function main() {
             memory,
             history,
             agentName: 'Vex',
-            frameBase64
+            frameBase64,
+            model: VEX_MODEL
           });
           console.timeEnd('Vex LLM');
 
@@ -446,7 +489,8 @@ async function main() {
             memory,
             history,
             agentName: 'Zuzu',
-            frameBase64
+            frameBase64,
+            model: ZUZU_MODEL
           });
           console.timeEnd('Zuzu LLM');
 
@@ -472,14 +516,21 @@ async function main() {
     runTurn(contextNote);
   });
 
+  let isExiting = false;
+
   // Exit routine that can be triggered multiple ways
   async function gracefulExit() {
+    if (isExiting) return;
+    isExiting = true;
+
     if (watchTimer) clearInterval(watchTimer);
-    const summary = await summarizeSession(history);
-    if (summary) {
-      memory.sessions.push(summary);
+    const result = await summarizeSession(history, memory.character_growth);
+    if (result) {
+      memory.sessions.push(result.sessionEntry);
+      memory.character_growth.vex = [...memory.character_growth.vex, ...result.vexAdd].slice(-8);
+      memory.character_growth.zuzu = [...memory.character_growth.zuzu, ...result.zuzuAdd].slice(-8);
       await saveMemory(memory);
-      console.log('\nSaved session summary to memory.json.');
+      console.log('\nSaved session summary and character growth to memory.json.');
     }
     if (obsConnected) await obs.disconnect();
     await twitchClient?.disconnect().catch(() => {});
