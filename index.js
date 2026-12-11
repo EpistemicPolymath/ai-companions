@@ -43,7 +43,7 @@ let lastVoiceTrigger = 0;
 let ttsEngine = null;
 const overlayClients = new Set();
 
-function startOverlayServer(onVoiceInput, onShutdown) {
+function startOverlayServer(onVoiceInput, onShutdown, clearVoiceQueue) {
   const server = http.createServer(async (req, res) => {
     if (req.url === '/shutdown') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -63,7 +63,8 @@ function startOverlayServer(onVoiceInput, onShutdown) {
             if (micBuffer.length > MAX_MIC_LINES) micBuffer.shift();
             console.log(`[Mic] ${clean}`);
 
-            if (shouldRespondToVoice(clean)) {
+            const handledCommand = handleVoiceCommand(clean, clearVoiceQueue);
+            if (!handledCommand && Date.now() >= quietUntil && shouldRespondToVoice(clean)) {
               const now = Date.now();
               if (now - lastVoiceTrigger > 5000) {
                 lastVoiceTrigger = now;
@@ -105,6 +106,68 @@ function startOverlayServer(onVoiceInput, onShutdown) {
   return { server, wss };
 }
 
+  let quietUntil = 0;
+
+const NUMBER_WORDS = {
+  one: 1, two: 2, three: 3, four: 4, five: 5,
+  six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
+  eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15,
+  twenty: 20, thirty: 30
+};
+
+function parseMinutesFromText(text) {
+  const digitMatch = text.match(/\b(\d{1,2})\s*(?:min|mins|minute|minutes)\b/i);
+  if (digitMatch) {
+    const n = Number(digitMatch[1]);
+    return n > 0 && n <= 120 ? n : null;
+  }
+
+  const wordRegex = new RegExp(`\\b(${Object.keys(NUMBER_WORDS).join('|')})\\s*(?:min|mins|minute|minutes)\\b`, 'i');
+  const wordMatch = text.match(wordRegex);
+  if (wordMatch) {
+    return NUMBER_WORDS[wordMatch[1].toLowerCase()] ?? null;
+  }
+
+  return null;
+}
+
+function handleVoiceCommand(text, clearVoiceQueue) {
+  const clean = text.trim();
+  if (!clean) return false;
+
+  const isResume =
+    /\b(start listening|resume listening|resume voice|you can talk again|talk again|unpause companions)\b/i.test(clean) ||
+    /\b(vex|zuzu|co-?hosts?|companions)\b.*\b(resume|listen again|come back)\b/i.test(clean);
+    
+  if (isResume) {
+    quietUntil = 0;
+    console.log('[Voice Command] Resumed quiet mode; voice, chat mentions, and auto-watch can trigger again.');
+    return true;
+  }
+
+  const mins = parseMinutesFromText(clean);
+  const wantsQuiet =
+    mins !== null ||
+    /\b(stop listening|pause listening|stop talking|be quiet|stay quiet|quiet mode|mute yourselves)\b/i.test(clean) ||
+    /\b(vex|zuzu|co-?hosts?|companions)\b.*\b(stop listening|stop talking|be quiet|quiet)\b/i.test(clean);
+
+  if (wantsQuiet) {
+    const durationMins = mins ?? 10;
+    quietUntil = Date.now() + durationMins * 60 * 1000;
+    if (clearVoiceQueue) clearVoiceQueue();
+    console.log(`[Voice Command] True quiet enabled for ${durationMins} minute(s).`);
+    return true;
+  }
+}
+
+  function clearVoiceQueue() {
+    for (let i = pendingQueue.length - 1; i >= 0; i--) {
+      if (typeof pendingQueue[i] === 'string' && pendingQueue[i].startsWith('[Voice]')) {
+        pendingQueue.splice(i, 1);
+      }
+    }
+  }
+
   function shouldRespondToVoice(text) {
     const clean = text.trim();
     const wordCount = clean.split(/\s+/).length;
@@ -115,7 +178,7 @@ function startOverlayServer(onVoiceInput, onShutdown) {
       clean.endsWith('?') ||
       /^(what|how|why|when|where|who|did you|can you|do you|should we|is that)\b/i.test(clean);
     const streamReactionCue =
-      /\b(frick|bulldicks?|nut?|ball|eyeball|eye suck|balls?|eyes?|died|death|messed up|reset|bad run|no way)\b/i.test(clean);
+      /\b(frick|fricked|bulldicks?|nut?|ball|eye ball|eye sack|eye suck|balls?|eyes?|died|death|messed up|reset|bad run|no way)\b/i.test(clean);
 
     return directAddress || isQuestion || streamReactionCue;
   }
@@ -184,12 +247,12 @@ function connectTwitchChat(onMention) {
     }
 
     if (/\b(vex|zuzu)\b/i.test(cleanMsg)) {
-      const now = Date.now();
-      if (now - lastMentionTrigger > 20000) {
-        lastMentionTrigger = now;
-        onMention(`Chat mentioned Vex/Zuzu: ${displayLabel} said "${cleanMsg}"`);
-      }
-    }
+          const now = Date.now();
+          if (now - lastMentionTrigger > 20000 && Date.now() >= quietUntil) {
+            lastMentionTrigger = now;
+            onMention(`Chat mentioned Vex/Zuzu: ${displayLabel} said "${cleanMsg}"`);
+          }
+        }
   });
 
   client.connect()
@@ -267,12 +330,13 @@ async function askAgent({ personaText, knowledgeText, memory, history, agentName
     : textPrompt;
 
   const response = await ai.models.generateContent({
-    model: MODEL,
-    contents,
-    config: {
-      systemInstruction: personaText
-    }
-  });
+      model: MODEL,
+      contents,
+      config: {
+        systemInstruction: personaText,
+        temperature: 0.9
+      }
+    });
 
   return (response.text ?? '').trim();
 }
@@ -310,11 +374,12 @@ async function main() {
   console.log(`[TTS] Ready! Vex=${VEX_VOICE}, Zuzu=${ZUZU_VOICE}`);
 
   const { server } = startOverlayServer(
-      (voiceNote) => {
-        runTurn(voiceNote);
-      },
-      () => gracefulExit()
-    );
+    (voiceNote) => {
+      runTurn(voiceNote);
+    },
+    () => gracefulExit(),
+    () => clearVoiceQueue()
+  );
   await connectOBS();
 
   const history = [];
@@ -326,6 +391,14 @@ async function main() {
   const SCREEN_CHECK = Symbol('screenCheck'); // Sends a special symbol to indicate a screen check turn
 
   async function runTurn(userMessage = null) {
+    const isAutomatedTurn =
+      userMessage === null ||
+      (typeof userMessage === 'string' &&
+        (userMessage.startsWith('[Voice]') || userMessage.startsWith('Chat mentioned ')));
+
+    if (isAutomatedTurn && Date.now() < quietUntil) {
+      return;
+    }
       if (typeof userMessage === 'string' && userMessage.startsWith('[Voice]')) {
         // Remove any older queued [Voice] prompts so they always answer your latest thought
         for (let i = pendingQueue.length - 1; i >= 0; i--) {
