@@ -7,7 +7,6 @@ import { stdin as input, stdout as output } from 'node:process';
 import { GoogleGenAI } from '@google/genai';
 import OBSWebSocket from 'obs-websocket-js';
 import tmi from 'tmi.js';
-import { KokoroTTS, TextSplitterStream } from 'kokoro-js';
 import { WebSocketServer } from 'ws';
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
@@ -20,6 +19,8 @@ const OBS_SOURCE = process.env.OBS_SOURCE_NAME || 'NS-OpenGOAL';
 const VEX_VOICE = process.env.VEX_VOICE || 'am_fenrir';
 const ZUZU_VOICE = process.env.ZUZU_VOICE || 'af_heart';
 const OVERLAY_PORT = Number(process.env.OVERLAY_PORT || 3777);
+const TTS_URL = process.env.TTS_URL || 'http://127.0.0.1:8880/tts';
+console.log('[TTS] Endpoint:', TTS_URL);
 
 const DATA_DIR = path.resolve('.');
 const KNOWLEDGE_PATH = path.join(DATA_DIR, 'Jak Master Knowledge Base.md');
@@ -40,7 +41,6 @@ const micBuffer = [];
 const MAX_MIC_LINES = 6;
 let lastVoiceTrigger = 0;
 
-let ttsEngine = null;
 const overlayClients = new Set();
 
 function startOverlayServer(onVoiceInput, onShutdown, clearVoiceQueue) {
@@ -183,42 +183,40 @@ function handleVoiceCommand(text, clearVoiceQueue) {
     return directAddress || isQuestion || streamReactionCue;
   }
 
-  async function speakInOverlay(speaker, text, voiceId) {
-    if (!ttsEngine || overlayClients.size === 0) return;
+async function speakInOverlay(speaker, text, voiceId) {
+  if (overlayClients.size === 0) return;
 
-    try {
-      const splitter = new TextSplitterStream();
-      const stream = ttsEngine.stream(splitter, { voice: voiceId });
+  try {
+    const res = await fetch(TTS_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, voice: voiceId, speed: 1.0 })
+    });
 
-      // Feed the text into the splitter and close it so it knows all sentences arrived
-      splitter.push(text);
-      splitter.close();
-
-      let chunkIndex = 0;
-      for await (const { audio } of stream) {
-        chunkIndex++;
-        if (chunkIndex === 1) {
-          console.log(`[TTS] ${speaker} first chunk ready!`);
-        }
-
-        const wavBuffer = Buffer.from(audio.toWav());
-        const payload = JSON.stringify({
-          type: 'speak',
-          speaker,
-          text,
-          audioBase64: wavBuffer.toString('base64')
-        });
-
-        for (const client of overlayClients) {
-          if (client.readyState === 1) {
-            client.send(payload);
-          }
-        }
-      }
-    } catch (err) {
-      console.log(`[TTS] Failed for ${speaker}: ${err.message}`);
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
     }
+    if (res.status === 204) return;
+
+    const wavBuffer = Buffer.from(await res.arrayBuffer());
+    console.log(`[TTS] ${speaker} audio ready (${voiceId})!`);
+
+    const payload = JSON.stringify({
+      type: 'speak',
+      speaker,
+      text,
+      audioBase64: wavBuffer.toString('base64')
+    });
+
+    for (const client of overlayClients) {
+      if (client.readyState === 1) {
+        client.send(payload);
+      }
+    }
+  } catch (err) {
+    console.log(`[TTS] Failed for ${speaker} (${voiceId}): ${err.message}`, err.cause ?? '');
   }
+}
 
 function connectTwitchChat(onMention) {
   if (!TWITCH_CHANNEL) {
@@ -367,10 +365,6 @@ async function main() {
   ]);
 
   console.log('[TTS] Loading local Kokoro voice model...');
-  ttsEngine = await KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', {
-    dtype: 'q8',
-    device: 'cpu'
-  });
   console.log(`[TTS] Ready! Vex=${VEX_VOICE}, Zuzu=${ZUZU_VOICE}`);
 
   const { server } = startOverlayServer(
